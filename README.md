@@ -79,6 +79,8 @@ Found a bug, have a better example, or want a notebook on a new framework? Open 
 
 For a deeper dive on *what* to measure, see the companion repo **[eval-atlas](https://github.com/yadavithirwani/eval-atlas)**.
 
+🎨 **New to machine learning itself?** The sister handbook **[visual-ml-handbook](https://github.com/yadavithirwani/visual-ml-handbook)** teaches ML from zero, one picture at a time: gradient descent, PCA, and a neural network built from scratch.
+
 ---
 
 <div align="center">
