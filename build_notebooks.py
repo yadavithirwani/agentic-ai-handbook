@@ -552,6 +552,256 @@ log.groupby("question").approved.mean()'''),
 - **Human approval logs are gold**: acceptance rate is the metric your stakeholders actually believe.
 - Run the suite in CI with a scripted model, and nightly with the real one.
 
-Where next? Read [eval-atlas](https://github.com/yadavithirwani/eval-atlas) for evaluation ideas by system type."""),
+Where next? Read [eval-atlas](https://github.com/yadavithirwani/eval-atlas) for evaluation ideas by system type.
+
+Next: [06 · Async subagents](06_async_subagents.ipynb)"""),
 ])
+# ---------------------------------------------------------------- 06 async subagents
+nb("06_async_subagents.ipynb", [
+("md", """# 06 · Async subagents: launch, keep talking, check back
+
+**The problem:** your supervisor agent delegates to subagents (research, data pulls, long analyses). If it *waits* for each one, the user stares at a spinner for minutes. Agent frameworks are moving to **async subagents**: the supervisor starts work in the background, keeps talking to the user, and checks back when results are ready.
+
+We build up to that in four steps, all offline:
+1. **Sequential** subagents: simple, slow.
+2. **Parallel fan-out** (`asyncio.gather`): faster, but the user still waits.
+3. **Async background subagents**: the supervisor gets `start / check / collect / cancel` tools and returns control immediately.
+4. **Failure isolation**: timeouts and cancellation, so one stuck subagent can't sink the brief.
+
+Then the same fan-out in **LangGraph** with `Send`, and when to use which."""),
+("code", MODEL_CELL),
+("md", "## 1. A research subagent\nA Pydantic AI agent with one slow tool. The latencies stand in for slow APIs or long research. A scripted `FunctionModel` plays the LLM: call `fetch`, then summarise."),
+("code", '''import asyncio, time
+from pydantic_ai import Agent, RunContext
+from pydantic_ai.models.function import FunctionModel, AgentInfo
+from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
+
+LATENCY = {"sales": 1.0, "competitor": 1.5, "supply": 2.0}   # seconds
+FACTS = {"sales": "Sales up 6% w/w, driven by the North promo.",
+         "competitor": "A competitor launched a generic at -20% price.",
+         "supply": "Kestrel Metals' lead time slipped from 3 to 7 weeks."}
+
+researcher = Agent(None, instructions="Research one topic with fetch and summarise it in one line.")
+
+@researcher.tool_plain
+async def fetch(topic: str) -> str:
+    await asyncio.sleep(LATENCY[topic])
+    return FACTS[topic]
+
+def user_prompt(messages):
+    return next(p.content for m in messages for p in getattr(m, "parts", []) if p.part_kind == "user-prompt")
+
+def research_script(messages, info: AgentInfo) -> ModelResponse:
+    topic = user_prompt(messages).split(":")[-1].strip()
+    returns = [p for m in messages for p in getattr(m, "parts", []) if p.part_kind == "tool-return"]
+    if not returns:
+        return ModelResponse(parts=[ToolCallPart("fetch", {"topic": topic})])
+    return ModelResponse(parts=[TextPart(f"[{topic}] {returns[-1].content}")])
+
+RESEARCH_MODEL = FunctionModel(research_script)
+
+async def run_sub(topic: str) -> str:
+    return (await researcher.run(f"Research topic: {topic}", model=RESEARCH_MODEL)).output
+
+print(await run_sub("sales"))'''),
+("md", "## 2. Sequential vs parallel fan-out"),
+("code", '''t0 = time.perf_counter()
+seq = [await run_sub(t) for t in LATENCY]
+print(f"sequential: {time.perf_counter() - t0:.1f}s")
+
+t0 = time.perf_counter()
+par = await asyncio.gather(*(run_sub(t) for t in LATENCY))
+print(f"parallel  : {time.perf_counter() - t0:.1f}s  (= the slowest subagent, not the sum)")
+print(*par, sep="\\n")'''),
+("md", """Parallel is ~2× faster here, but the **supervisor is still blocked** until the slowest subagent finishes. With real research subagents that's minutes, not seconds.
+
+## 3. Async subagents: the supervisor never waits
+Give the supervisor four tools over a tiny task manager. `start_research` creates a background `asyncio.Task` and returns an id **immediately**."""),
+("code", '''import itertools
+
+class TaskManager:
+    def __init__(self, timeout_s: float = 10.0):
+        self.tasks: dict[str, asyncio.Task] = {}
+        self.topics: dict[str, str] = {}
+        self._ids = itertools.count(1)
+        self.timeout_s = timeout_s
+
+    def start(self, topic: str) -> str:
+        tid = f"task-{next(self._ids)}"
+        self.tasks[tid] = asyncio.create_task(asyncio.wait_for(run_sub(topic), self.timeout_s))
+        self.topics[tid] = topic
+        return tid
+
+    def status(self, tid: str) -> str:
+        t = self.tasks[tid]
+        if not t.done():
+            return "running"
+        if t.cancelled():
+            return "cancelled"
+        if isinstance(t.exception(), asyncio.TimeoutError):
+            return "timed out"
+        return "failed" if t.exception() else "done"
+
+    async def collect(self, tid: str) -> str:
+        try:
+            return await self.tasks[tid]
+        except asyncio.TimeoutError:
+            return f"[{self.topics[tid]}] timed out"
+        except asyncio.CancelledError:
+            return f"[{self.topics[tid]}] cancelled"
+        except Exception as e:                      # one broken subagent must not sink the others
+            return f"[{self.topics[tid]}] failed: {e}"
+
+    def cancel(self, tid: str) -> str:
+        self.tasks[tid].cancel()
+        return "cancelling"
+
+supervisor = Agent(None, deps_type=TaskManager, instructions=(
+    "You coordinate research subagents. Start long research in the background with start_research, "
+    "answer the user right away, and use check_research / collect_research when they ask for results."))
+
+# async tools run on the event loop, which is what lets them create background tasks
+@supervisor.tool
+async def start_research(ctx: RunContext[TaskManager], topic: str) -> str:
+    return ctx.deps.start(topic)
+
+@supervisor.tool
+async def check_research(ctx: RunContext[TaskManager], task_id: str) -> str:
+    return ctx.deps.status(task_id)
+
+@supervisor.tool
+async def collect_research(ctx: RunContext[TaskManager], task_id: str) -> str:
+    return await ctx.deps.collect(task_id)
+
+@supervisor.tool
+async def cancel_research(ctx: RunContext[TaskManager], task_id: str) -> str:
+    return ctx.deps.cancel(task_id)'''),
+("md", "The scripted supervisor below behaves the way we'd want a real model to: on *\"brief me\"* it starts all three subagents **in one turn** and replies at once; on *\"status?\"* it checks; on *\"full brief\"* it collects."),
+("code", '''def latest_prompt_and_returns(messages):
+    returns = []
+    for m in reversed(messages):
+        parts = getattr(m, "parts", [])
+        prompt = next((p.content for p in parts if p.part_kind == "user-prompt"), None)
+        if prompt is not None:
+            return prompt.lower(), returns
+        returns = [p for p in parts if p.part_kind == "tool-return"] + returns
+    return "", returns
+
+def supervisor_script(messages, info: AgentInfo) -> ModelResponse:
+    prompt, rets = latest_prompt_and_returns(messages)
+    started = [p.content for m in messages for p in getattr(m, "parts", [])
+               if p.part_kind == "tool-return" and p.tool_name == "start_research"]
+    if "brief me" in prompt:
+        if not rets:
+            return ModelResponse(parts=[ToolCallPart("start_research", {"topic": t}) for t in LATENCY])
+        return ModelResponse(parts=[TextPart(f"On it: started {len(rets)} research tasks in the background "
+                                             f"({', '.join(r.content for r in rets)}). Meanwhile: last week's forecast "
+                                             "was 1,240 units. Ask me for the full brief whenever you like.")])
+    if "status" in prompt:
+        if not rets:
+            return ModelResponse(parts=[ToolCallPart("check_research", {"task_id": t}) for t in started])
+        return ModelResponse(parts=[TextPart(" | ".join(f"{t}: {r.content}" for t, r in zip(started, rets)))])
+    if "full brief" in prompt:
+        if not rets:
+            return ModelResponse(parts=[ToolCallPart("collect_research", {"task_id": t}) for t in started])
+        return ModelResponse(parts=[TextPart("Weekly brief:\\n" + "\\n".join("- " + str(r.content) for r in rets))])
+    return ModelResponse(parts=[TextPart("How can I help?")])
+
+SUPERVISOR_MODEL = FunctionModel(supervisor_script)
+tm = TaskManager()
+history = []
+
+async def chat(msg: str):
+    global history
+    t0 = time.perf_counter()
+    r = await supervisor.run(msg, model=SUPERVISOR_MODEL, deps=tm, message_history=history)
+    history = r.all_messages()
+    print(f"YOU: {msg}\\nAGENT ({time.perf_counter() - t0:.2f}s): {r.output}\\n")
+
+await chat("Brief me on this week's demand drivers")
+await chat("What's the status?")
+await asyncio.sleep(1.6)                     # the user reads something else for a bit
+await chat("What's the status?")
+await chat("Give me the full brief")'''),
+("md", """The first reply comes back in **milliseconds** while three subagents work in the background. The user can keep talking; `collect_research` only waits for whatever is still running.
+
+## 4. Failure isolation: timeouts and cancellation
+One subagent hangs, one gets cancelled because the user changed their mind. The brief still ships with what finished."""),
+("code", '''LATENCY["supply"] = 30.0                     # a subagent that would hang for 30s
+tm2 = TaskManager(timeout_s=2.5)
+ids = {t: tm2.start(t) for t in LATENCY}
+await asyncio.sleep(0.2)                      # subagents are under way...
+tm2.cancel(ids["competitor"])                 # ...when the user says "skip the competitor scan"
+
+t0 = time.perf_counter()
+brief = await asyncio.gather(*(tm2.collect(i) for i in ids.values()))
+print(f"collected in {time.perf_counter() - t0:.1f}s (bounded by the timeout, not the hang)")
+print({t: tm2.status(i) for t, i in ids.items()})
+print(*brief, sep="\\n")
+LATENCY["supply"] = 2.0'''),
+("md", """## 5. The same fan-out in LangGraph
+`Send` launches one `research` branch per topic in a single superstep; a reducer gathers the results. Fast and checkpointed, but **the graph run still waits** for all branches. That's parallel, not async. For background work you start a separate run (or use a framework with async subagents) and poll it, exactly like section 3."""),
+("code", '''import operator
+from typing import Annotated, TypedDict
+from langgraph.graph import StateGraph, START, END
+from langgraph.types import Send
+
+class BriefState(TypedDict):
+    topics: list[str]
+    findings: Annotated[list[str], operator.add]
+    brief: str
+
+class Job(TypedDict):
+    topic: str
+
+async def research(job: Job) -> dict:
+    return {"findings": [await run_sub(job["topic"])]}
+
+def fan_out(state: BriefState):
+    return [Send("research", {"topic": t}) for t in state["topics"]]
+
+def merge(state: BriefState) -> dict:
+    return {"brief": "\\n".join(sorted(state["findings"]))}
+
+g = StateGraph(BriefState)
+g.add_node("research", research)
+g.add_node("merge", merge)
+g.add_conditional_edges(START, fan_out, ["research"])
+g.add_edge("research", "merge")
+g.add_edge("merge", END)
+graph = g.compile()
+
+t0 = time.perf_counter()
+out = await graph.ainvoke({"topics": list(LATENCY), "findings": []})
+print(f"LangGraph fan-out: {time.perf_counter() - t0:.1f}s")
+print(out["brief"])'''),
+("md", "## 6. With a real model\nSame tools, a real supervisor. Watch whether it starts all tasks in one turn and answers without waiting; that's worth an eval of its own (see notebook 05)."),
+("code", '''if REAL_MODEL:
+    tm, history = TaskManager(), []
+    r = await supervisor.run("Brief me on this week's demand drivers: sales, competitor and supply.",
+                             model=REAL_MODEL, deps=tm)
+    print(r.output)
+    await asyncio.sleep(2.5)
+    r = await supervisor.run("Give me the full brief now.", model=REAL_MODEL, deps=tm, message_history=r.all_messages())
+    print(r.output)
+else:
+    print("Set HANDBOOK_MODEL to run this cell.")'''),
+("md", """## When to use which
+
+| Pattern | User waits for | Use when |
+|---|---|---|
+| **Sequential** | the sum of all subagents | each step needs the previous result |
+| **Parallel fan-out** (`gather`, LangGraph `Send`) | the slowest subagent | independent pieces, seconds not minutes |
+| **Async background** (start / check / collect / cancel) | nothing | long research, slow APIs, anything a human would "kick off and come back to" |
+
+## Takeaways
+- Async subagents are a **tool design** problem more than a framework one: `start` returns an id, `check` is cheap, `collect` is the only thing that waits.
+- Always put a **timeout** on background work and make `collect` return partial results; one stuck subagent should never block the brief.
+- Let the user **cancel**. Priorities change mid-task.
+- Evaluate the supervisor's *behaviour* (did it start everything in one turn? did it answer before collecting?), not only the final brief.
+- LangChain's Deep Agents recently added async subagents built on this same idea; the tools above are the minimal version of the pattern.
+
+Back to the start: [01 · LangGraph starter](01_langgraph_starter.ipynb) · More: [harness-doctor](https://github.com/yadavithirwani/harness-doctor) for finding tool-design problems in agent traces."""),
+])
+
 print("notebooks written to", OUT)

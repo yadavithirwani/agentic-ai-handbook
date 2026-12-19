@@ -32,6 +32,7 @@ Every notebook **runs offline first** with test models and plain Python, so you 
 | 03 | [**MCP: tools for any agent**](notebooks/03_mcp_tools_for_agents.ipynb) | Build an MCP server, call it from a raw client, plug it into an agent, **MCP design tips** | 20 min |
 | 04 | [**Build a coding agent**](notebooks/04_build_a_coding_agent.ipynb) | The read → edit → test loop behind Claude Code / Codex / Cursor, sandboxing, stop conditions | 25 min |
 | 05 | [**Evals & human-in-the-loop**](notebooks/05_evals_and_human_in_the_loop.ipynb) | Output checks, **trajectory checks**, LLM-as-judge, acceptance rate as your north-star metric | 25 min |
+| 06 | [**Async subagents**](notebooks/06_async_subagents.ipynb) | Sequential vs parallel vs **background subagents** (start / check / collect / cancel), timeouts, LangGraph `Send` fan-out | 20 min |
 | 📓 | [**Field notes**](LESSONS.md) | 12 lessons from putting agents in front of real users | 10 min |
 
 ```mermaid
